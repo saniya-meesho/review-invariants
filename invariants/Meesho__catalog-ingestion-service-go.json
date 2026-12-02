@@ -1,0 +1,17 @@
+{
+  "repo": "Meesho/catalog-ingestion-service-go",
+  "invariants": [
+    {
+      "id": "inv-2e5bc1",
+      "paths": [
+        "configs/catalog-ingestion-consumer/application-*.yml"
+      ],
+      "symbols": [],
+      "rule": "Each env file must use that env's own hosts, ports and IDs; never copy stg values into prd/int.",
+      "why": "Prd configs were copied from stg in earlier PRs (wrong ES host and port).",
+      "source": "https://github.com/Meesho/catalog-ingestion-service-go/pull/36#discussion_r3727605557",
+      "author": "saniyamathur",
+      "added": "2026-12-02"
+    }
+  ]
+}
