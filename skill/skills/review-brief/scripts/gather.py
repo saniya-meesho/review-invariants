@@ -752,8 +752,8 @@ def existing_comments(repo, number, use_gh):
 
 
 def existing_comments_rest(repo, number):
-    if not (use_gh and repo and number):
-        return None
+    """Fallback when GraphQL fails: top-level inline comments and reviews, no resolution state.
+    The caller has already checked that gh is usable."""
     out = {"resolution": False, "inline": [], "reviews": []}
     for cm in gh_json(["api", "--paginate", "repos/%s/pulls/%d/comments" % (repo, number)], list) or []:
         if cm.get("in_reply_to_id"):
