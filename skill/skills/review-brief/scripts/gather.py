@@ -8,6 +8,7 @@ Run from inside a local clone of the repo under review.
   gather.py --local origin/develop HEAD  # a branch before it is a PR (no GitHub calls needed)
 
 Options:
+  --fast              skip blame history and caller search (quick triage only)
   --repo OWNER/REPO   override the GitHub repo
   --out DIR           output folder (default ~/.cache/review-brief/<owner__repo>/<pr-or-branch>)
   --no-gh             never call GitHub (history then relies on '(#123)' in commit subjects)
@@ -35,7 +36,7 @@ import invariants as inv_store  # noqa: E402
 
 # ----------------------------------------------------------------------------- limits
 MAX_FILES_FORMAT_CHECK = 300
-MAX_BLAME_CALLS = 40
+MAX_BLAME_CALLS = 80
 MAX_PR_LOOKUPS = 15
 MAX_HISTORY_PRS = 8
 MAX_SIGNAL_HITS = 8
@@ -51,8 +52,14 @@ GENERATED = [
     r"\.pb\.go$", r"_gen\.go$", r"\.gen\.go$", r"zz_generated", r"(^|/)mock_[^/]*\.go$",
     r"(^|/)mocks?/", r"(^|/)generated/", r"(^|/)gen/", r"(^|/)(target|build|dist|out)/",
     r"\.min\.(js|css)$", r"(^|/)vendor/", r"_pb2(_grpc)?\.py$",
+    # python / frontend
+    r"(^|/)(poetry\.lock|uv\.lock|Pipfile\.lock)$", r"(^|/)__snapshots__/", r"\.snap$",
+    r"\.generated\.[jt]sx?$", r"(^|/)__generated__/", r"\.map$",
 ]
+ASSETS = [r"\.(svg|png|jpe?g|gif|webp|ico|woff2?|ttf|eot|otf|mp4|mp3|lottie)$"]
+I18N = [r"(^|/)(locales?|i18n|translations?|lang)/.*\.(json|ya?ml|po)$"]
 TESTS = [r"_test\.go$", r"(^|/)src/test/", r"Tests?\.java$", r"IT\.java$", r"(^|/)testdata/",
+         r"(^|/)tests?/.*\.py$", r"_test\.py$", r"(^|/)conftest\.py$", r"\.stories\.[jt]sx?$", r"(^|/)(cypress|e2e|playwright)/",
          r"(^|/)__tests__/", r"\.(spec|test)\.[jt]sx?$", r"(^|/)test_[^/]*\.py$"]
 DOCS = [r"\.(md|rst|txt|adoc)$", r"(^|/)docs?/"]
 
@@ -61,7 +68,7 @@ PATH_SIGNALS = [
      "Schema/data migration: irreversible in prod; check locking, backfill, rollback and both services sharing the DB."),
     ("app-config", r"(application[^/]*\.(ya?ml|properties)$|(^|/)cac/|(^|/)config/.*\.(ya?ml|json|properties)$|values[^/]*\.ya?ml$|\.conf$)",
      "Runtime config: check env overrides, defaults, and that every deployable has the key."),
-    ("dependency", r"(^|/)(pom\.xml|build\.gradle(\.kts)?|settings\.gradle|go\.mod)$",
+    ("dependency", r"(^|/)(pom\.xml|build\.gradle(\.kts)?|settings\.gradle|go\.mod|package\.json|requirements[^/]*\.txt|pyproject\.toml|setup\.py|setup\.cfg|Pipfile)$",
      "Dependency change: check version jumps, transitive conflicts, licence, and why it is needed."),
     ("api-contract", r"(\.proto$|openapi|swagger|(^|/)(dto|request|response|contract|api)s?/|Controller\.java$|_handler\.go$|(^|/)handlers?/)",
      "Public contract: callers in other services may break; check backward compatibility."),
@@ -69,7 +76,9 @@ PATH_SIGNALS = [
      "Elasticsearch mapping/template: field type changes need a reindex; sort/aggregate fields need keyword/doc_values."),
     ("mq-schema", r"(\.avsc$|(^|/)(events?|schemas?|messages?)/)",
      "Event schema: every consumer must handle the new shape; check ordering and replay."),
-    ("ci-deploy", r"(Jenkinsfile|Dockerfile|\.github/workflows/|helm/|k8s/|deploy/)",
+    ("build-config", r"(^|/)(webpack[^/]*\.[jt]s|vite\.config\.[jt]s|next\.config\.[jt]s|tsconfig[^/]*\.json|babel\.config\.[jt]s|\.babelrc|module-federation[^/]*|\.env[^/]*)$",
+     "Build/bundler/env config: affects every page or microfrontend that builds with it."),
+    ("ci-deploy", r"(Jenkinsfile|Dockerfile|\.github/workflows/|helm/|k8s/|deploy/|databricks[^/]*\.(ya?ml|json)$|(^|/)jobs?/.*\.(ya?ml|json)$)",
      "Build/deploy change: affects every release of this service."),
 ]
 
@@ -121,6 +130,52 @@ LINE_SIGNALS = [
     ("feature-flag", "±",
      r"(?i)(feature_?flag|isEnabled\(|ab_?test|experiment|toggle|rollout|\bgate\b)",
      None, "Feature flag/experiment: check the default, the off-path, and cleanup."),
+    # ---- Python
+    ("py-swallowed-error", "+",
+     r"^\s*except\s*(Exception|BaseException)?\s*(as\s+\w+)?\s*:\s*(pass|continue|return\b.*)?\s*$",
+     ("python",), "Broad except: check the error is re-raised or deliberately absorbed, and that it is logged and counted."),
+    ("null-guard-removed", "-", r"\bis (not )?None\b|\bif not \w+\s*:", ("python",),
+     "A None/empty guard was removed: confirm the value can no longer be missing."),
+    ("py-http-no-timeout", "+", r"\b(requests|httpx)\.(get|post|put|patch|delete|request)\((?!.*timeout)", ("python",),
+     "HTTP call without a timeout can hang the worker or job."),
+    ("py-mutable-default", "+", r"^\s*def\s+\w+\(.*=\s*(\[\]|\{\}|set\(\))", ("python",),
+     "Mutable default argument is shared across calls."),
+    ("py-unsafe", "+", r"\b(eval|exec)\(|pickle\.loads?\(|yaml\.load\((?!.*Loader)|subprocess\.\w+\(.*shell\s*=\s*True", ("python",),
+     "Unsafe evaluation/deserialisation or shell=True: check the input can't be controlled by a user."),
+    ("py-concurrency", "+", r"\b(threading|multiprocessing|concurrent\.futures|asyncio)\b|\bawait\b|ThreadPool|ProcessPool", ("python",),
+     "Concurrency: check shared state, event-loop blocking and that pools are closed."),
+    ("spark-driver", "+", r"\.(collect|toPandas)\(\)|\.count\(\)\s*(==|>|<|!=)", ("python",),
+     "Pulls data to the Spark driver: check the size is bounded, or it can OOM the job."),
+    ("spark-cache", "±", r"\.(persist|cache|unpersist)\(", ("python",),
+     "Spark cache: check every persist is unpersisted on all paths (including errors), and that cached frames aren't recomputed differently."),
+    ("spark-write", "+", r"\.mode\(\s*[\"'](overwrite|append)[\"']|saveAsTable\(|insertInto\(|MERGE\s+INTO|\bDELETE\s+FROM|\bTRUNCATE\b|\bvacuum\b",
+     ("python",), "Table write: check the target, overwrite vs append, idempotency on rerun, and schema drift."),
+    ("sql-fstring", "+", r"spark\.sql\(\s*f[\"']|\.execute\(\s*f[\"']|f[\"'][^\"']*\b(SELECT|INSERT|UPDATE|DELETE|MERGE)\b[^\"']*\{", ("python",),
+     "SQL built with an f-string: check no value comes from user or upstream data (injection, quoting)."),
+    ("py-datetime", "+", r"datetime\.(now|utcnow|today)\(\)|time\.time\(\)", ("python",),
+     "Wall-clock time: check the time zone (IST vs UTC) and that reruns/backfills get the right date."),
+    # ---- Frontend (JS/TS/React)
+    ("fe-xss", "+", r"dangerouslySetInnerHTML|\.innerHTML\s*=|\beval\(|new Function\(|document\.write", ("ts",),
+     "Raw HTML/eval: check the content is sanitised and never user-controlled."),
+    ("fe-storage-secret", "+", r"(localStorage|sessionStorage)\.setItem\(.*(token|auth|jwt|session|password)", ("ts",),
+     "Credentials in web storage are readable by any script on the page."),
+    ("fe-effect", "+", r"\buse(Effect|LayoutEffect|Callback|Memo)\(", ("ts",),
+     "Hook with dependencies: check the dependency array (stale values, render loops) and cleanup."),
+    ("fe-timer", "+", r"\bset(Timeout|Interval)\(", ("ts",),
+     "Timer: check it is cleared on unmount and long delays (>24.8 days) are chunked."),
+    ("fe-list-key", "+", r"key=\{\s*(i|idx|index)\s*\}", ("ts",),
+     "Array index as React key: items re-render wrongly when the list is reordered or filtered."),
+    ("fe-debug", "+", r"\bconsole\.(log|debug)\(|\bdebugger\b", ("ts",), "Debug output left in."),
+    ("fe-env", "+", r"process\.env\.|import\.meta\.env\.|window\.__\w+", ("ts",),
+     "Env/global config: check every environment defines it and nothing secret ships to the browser."),
+    ("fe-api", "±", r"\b(fetch|axios(\.\w+)?|useQuery|useMutation|apiClient\.\w+|http\.\w+)\(|/api/v?\d", ("ts",),
+     "API call: check error and loading states, retries, and that the backend contract matches."),
+    ("fe-routing", "±", r"\b(navigate|router\.(push|replace)|history\.push|window\.location|<Route\b|path\s*:\s*[\"'`]/)", ("ts",),
+     "Navigation/route change: check deep links, back button and analytics on the old path."),
+    ("fe-analytics", "±", r"\b(track|logEvent|sendEvent|analytics\.\w+|gtag|dataLayer\.push)\(", ("ts",),
+     "Analytics event: check name and payload match what dashboards expect; renames break funnels."),
+    ("fe-a11y", "+", r"<img(?![^>]*\balt=)[^>]*>|<(div|span)[^>]*\bonClick=", ("ts",),
+     "Accessibility: image without alt, or a click handler on a non-interactive element."),
     ("time-money", "+",
      r"(?i)(LocalDateTime\.now|new Date\(|time\.Now\(\)|ZoneId|TimeZone|\bdouble\b.*(price|amount|mrp)|float64.*(price|amount|mrp)|BigDecimal|RoundingMode)",
      None, "Time zone or money arithmetic: check IST/UTC, and that money is not a float."),
@@ -189,6 +244,10 @@ def lang_of(path):
         return "java"
     if path.endswith(".go"):
         return "go"
+    if path.endswith((".py", ".pyi")):
+        return "python"
+    if path.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue")):
+        return "ts"
     return "other"
 
 
@@ -269,6 +328,11 @@ def is_trivial(line, lang):
         return True
     if lang == "go" and (s.startswith("import") or s.startswith("package ") or re.fullmatch(r'(\w+\s+)?"[\w./-]+"', s)):
         return True
+    if lang == "python" and (re.match(r"(import\s|from\s+\S+\s+import\s)", s) or s in ('"""', "'" * 3, "else:", "try:", "pass")):
+        return True
+    if lang == "ts" and (re.match(r"(import\s|export\s+\*\s+from\s|\}\s*from\s+['\"])", s)
+                         or re.fullmatch(r"</?[\w.]*\s*/?>|/>|\)\}?;?|\}\)?;?|\]\)?;?|[\w-]+=\{?[\w.'\"]*\}?", s)):
+        return True
     return False
 
 
@@ -284,6 +348,10 @@ def classify(files, base, head, use_git, notes):
             f["kind"] = "binary"
         elif any_match(p, GENERATED):
             f["kind"] = "generated"
+        elif any_match(p, ASSETS):
+            f["kind"] = "asset"
+        elif any_match(p, I18N):
+            f["kind"] = "i18n"
         elif any_match(p, TESTS):
             f["kind"] = "test"
         elif any_match(p, DOCS):
@@ -339,6 +407,46 @@ def group_env_configs(files):
     return out
 
 
+def find_copies(files):
+    """Files whose edit is an exact copy of another file's edit (e.g. a helper duplicated into two
+    packages) are read once. Same-named files with mostly the same added lines are flagged as
+    near-copies so the reviewer compares them instead of reading both in full."""
+    def sig(f, kind):
+        return collections.Counter(l[2].strip() for h in f["hunks"] for l in h["lines"] if l[0] == kind and l[2].strip())
+    prod = [f for f in files if f["kind"] == "prod" and not f.get("env_dup_of") and f["status"] != "D" and f["hunks"]]
+    seen, out = {}, []
+    for f in sorted(prod, key=lambda f: f["path"]):
+        plus, minus = sig(f, "+"), sig(f, "-")
+        if sum(plus.values()) < 8:
+            continue
+        key = (frozenset(plus.items()), frozenset(minus.items()))
+        if key in seen:
+            f["env_dup_of"] = seen[key]
+            out.append({"file": f["path"], "copy_of": seen[key], "exact": True})
+        else:
+            seen[key] = f["path"]
+    by_name = collections.defaultdict(list)
+    for f in prod:
+        if not f.get("env_dup_of"):
+            by_name[re.sub(r"[^a-z0-9]", "", f["path"].rsplit("/", 1)[-1].lower())].append(f)
+    for group in by_name.values():
+        if len(group) < 2:
+            continue
+        group.sort(key=lambda f: -f["added"])
+        rep_f = group[0]
+        rp = sig(rep_f, "+")
+        for f in group[1:]:
+            fp = sig(f, "+")
+            if sum(fp.values()) < 8 or sum(rp.values()) < 8:
+                continue
+            common = sum((rp & fp).values())
+            if common and common >= 0.5 * min(sum(rp.values()), sum(fp.values())):
+                f["near_copy_of"] = rep_f["path"]
+                out.append({"file": f["path"], "copy_of": rep_f["path"], "exact": False,
+                            "shared": common, "lines": sum(fp.values())})
+    return out
+
+
 def mark_moved(files):
     """Added lines whose exact (whitespace-normalised) text was removed elsewhere = moved code."""
     pool = collections.Counter()
@@ -353,6 +461,7 @@ def mark_moved(files):
     for f in files:
         f["moved"] = 0
         f["careful"] = 0
+        f["removed_logic"] = sum(1 for h in f["hunks"] for k, _, t in h["lines"] if k == "-" and not is_trivial(t, f.get("lang", "other")))
         if f["kind"] != "prod" or f["format_only"] or f["pure_rename"] or f.get("env_dup_of"):
             continue
         for h in f["hunks"]:
@@ -373,6 +482,12 @@ def needs_read(f):
 
 GO_DEF = re.compile(r"^(?:func\s+(?:\([^)]*\)\s*)?|type\s+|var\s+|const\s+)([A-Za-z_]\w*)|^\s+([A-Z]\w*)\s*(?:=|\s+\w[\w.\[\]*]*\s*=)")
 JAVA_DEF = re.compile(r"\b(?:class|interface|record|enum)\s+(\w+)")
+PY_DEF = re.compile(r"^(?:async\s+)?def\s+([A-Za-z_]\w*)|^class\s+([A-Za-z_]\w*)|^([A-Z][A-Z0-9_]{3,})\s*[:=]")
+PY_SIG = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(")
+TS_DEF = re.compile(r"^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)"
+                    r"|^\s*(?:const|function)\s+([A-Z][\w$]*)\b")
+TS_IMPORT = re.compile(r"""(?:from\s+|import\s*\(\s*|require\(\s*)['"](\.{1,2}/[^'"]+)['"]""")
+PY_IMPORT = re.compile(r"^\s*from\s+(\.+[\w.]*)\s+import\s")
 CONFIG_KEY_DEF = re.compile(r"(?:mapstructure|yaml|json|koanf):\"([\w.-]+)\"|@Value\(\"\$\{([\w.-]+)|prefix\s*=\s*\"([\w.-]+)\"")
 YAML_KEY = re.compile(r"^\s*([\w-]{4,}):")
 COMMON = {"main", "init", "String", "Error", "New", "Get", "Set", "Close", "Run", "Start", "Stop", "Name", "Value",
@@ -380,9 +495,13 @@ COMMON = {"main", "init", "String", "Error", "New", "Get", "Set", "Close", "Run"
 
 
 def test_target(f, files):
-    """foo_test.go -> foo.go, FooTest.java -> Foo.java (same name in the PR)."""
+    """foo_test.go -> foo.go, FooTest.java -> Foo.java, test_foo.py -> foo.py,
+    Foo.test.tsx / Foo.stories.tsx -> Foo.tsx (same name somewhere in the PR)."""
     name = f["path"].rsplit("/", 1)[-1]
-    cands = [re.sub(r"_test\.go$", ".go", name), re.sub(r"(Test|Tests|IT)\.java$", ".java", name)]
+    cands = [re.sub(r"_test\.go$", ".go", name), re.sub(r"(Test|Tests|IT)\.java$", ".java", name),
+             re.sub(r"^test_(.+\.py)$", r"\1", name), re.sub(r"_test\.py$", ".py", name),
+             re.sub(r"\.(test|spec|stories)\.([jt]sx?)$", r".\2", name)]
+    cands += [c.replace(".ts", ".tsx") for c in cands if c.endswith(".ts")] + [c[:-1] for c in cands if c.endswith(".tsx")]
     for g in files:
         if g is not f and g["kind"] == "prod" and g["path"].rsplit("/", 1)[-1] in cands:
             return g["path"]
@@ -408,18 +527,54 @@ def reading_order(files):
                 m = JAVA_SIG.match(line)
                 if m:
                     syms.add(m.group(4))
+            elif f["lang"] == "python":
+                m = PY_DEF.match(line)
+                if m:
+                    syms.add(m.group(1) or m.group(2) or m.group(3))
+            elif f["lang"] == "ts":
+                m = TS_DEF.match(line)
+                if m:
+                    syms.add(m.group(1) or m.group(2))
             for km in CONFIG_KEY_DEF.findall(line):
                 ks.update(k.split(".")[-1] for k in km if k)
         defines[f["path"]] = {x for x in syms if x and len(x) >= 4 and x not in COMMON}
         keys[f["path"]] = ks
     before = collections.defaultdict(set)  # path -> files that should be read before it
     used_by = collections.defaultdict(set)
+    paths = {f["path"] for f in prod}
+
+    def resolve(src, spec, lang):
+        base_dir = os.path.dirname(src)
+        if lang == "python":  # from .x.y import z  /  from ..pkg import z
+            dots = len(spec) - len(spec.lstrip("."))
+            rel = spec.lstrip(".").replace(".", "/")
+            d = base_dir
+            for _ in range(dots - 1):
+                d = os.path.dirname(d)
+            stem = os.path.normpath(os.path.join(d, rel)) if rel else d
+            cands = [stem + ".py", stem + "/__init__.py"]
+        else:
+            stem = os.path.normpath(os.path.join(base_dir, spec))
+            cands = [stem] + [stem + e for e in (".ts", ".tsx", ".js", ".jsx")] + [stem + "/index" + e for e in (".ts", ".tsx", ".js")]
+        return next((c for c in cands if c in paths and c != src), None)
+    for g in prod:
+        if g["lang"] not in ("python", "ts"):
+            continue
+        text = "\n".join(l[2] for h in g["hunks"] for l in h["lines"] if l[0] in "+ ")
+        specs = PY_IMPORT.findall(text) if g["lang"] == "python" else TS_IMPORT.findall(text)
+        for spec in specs:
+            dep = resolve(g["path"], spec, g["lang"])
+            if dep:
+                before[g["path"]].add(dep)
+                used_by[dep].add((g["path"], "import"))
     for f in prod:
         for g in prod:
             if f is g:
                 continue
             gtext = added[g["path"]]
-            hit = [x for x in defines[f["path"]] if re.search(r"\b%s\b" % re.escape(x), gtext)]
+            hit = [x for x in defines[f["path"]] - defines[g["path"]] if re.search(r"\b%s\b" % re.escape(x), gtext)]
+            if g["lang"] in ("python", "ts") and f["lang"] == g["lang"]:
+                hit = []  # for these, the import graph below is the reliable signal
             if g["path"].endswith((".yml", ".yaml", ".properties")):
                 ykeys = {m.group(1) for m in map(YAML_KEY.match, gtext.splitlines()) if m}
                 hit += sorted(keys[f["path"]] & ykeys)
@@ -443,18 +598,25 @@ def reading_order(files):
     def rank(f):  # ties: config/schema last, then the file with more careful lines first
         cfg = f["path"].endswith((".yml", ".yaml", ".properties", ".json"))
         return (cfg, -f["careful"], f["path"])
-    order, done, left = [], set(), {f["path"]: f for f in prod}
+    tail = [f for f in prod if f["status"] == "D" or f["careful"] == 0]
+    tail_paths = {f["path"] for f in tail}
+    copies_ = {f["path"] for f in prod if f.get("near_copy_of")}  # placed right after their original
+    order, done = [], set(tail_paths) | copies_
+    left = {f["path"]: f for f in prod if f["path"] not in tail_paths and f["path"] not in copies_}
     while left:
         ready = [f for p_, f in left.items() if not (before[p_] - done)]
         nxt = min(ready or left.values(), key=rank)  # a cycle falls back to rank
         order.append(nxt)
         done.add(nxt["path"])
         del left[nxt["path"]]
+    order += sorted(tail, key=lambda f: (f["status"] == "D", f["path"]))
     by_path = {f["path"]: f for f in files}
-    dups = collections.defaultdict(list)
+    dups, near = collections.defaultdict(list), collections.defaultdict(list)
     for f in files:
         if f.get("env_dup_of"):
             dups[f["env_dup_of"]].append(f["path"])
+        if f.get("near_copy_of"):
+            near[f["near_copy_of"]].append(f["path"])
     out, placed = [], set()
 
     def entry(path, read, why, **extra):
@@ -467,20 +629,33 @@ def reading_order(files):
 
     # 1. files that need a read, definitions first; each followed by its identical env copies and its tests
     for f in order:
-        if f["careful"] == 0:  # only comments, imports or moved lines changed
-            entry(f["path"], "skim", "comments/imports only" if not f["moved"] else "moved code only")
+        if f["path"] in placed:  # already listed as a near-copy right after its original
+            continue
+        if f["status"] == "D":
+            entry(f["path"], "skim", "deleted: check nothing still imports or calls it (see Blast radius)")
+            continue
+        if f["careful"] == 0:  # nothing new to read: comments/imports, moved code, or removals only
+            if f["removed_logic"]:
+                label = "only removes code (%d lines): check nothing still uses it" % f["removed_logic"]
+            else:
+                label = "moved code only" if f["moved"] else "comments/imports only"
+            entry(f["path"], "skim", label)
             for t in tests.get(f["path"], []):
                 entry(t, "skim", "tests " + f["path"].rsplit("/", 1)[-1])
             continue
         entry(f["path"], "careful", "", defines=sorted(defines[f["path"]])[:6], uses_from=sorted(before[f["path"]]),
               used_by=sorted("%s (%s)" % u for u in used_by[f["path"]])[:5], tests=tests.get(f["path"], []))
         for d in sorted(dups.get(f["path"], [])):
-            entry(d, "skim", "same change as " + f["path"].rsplit("/", 1)[-1])
+            entry(d, "skim", "same change as " + f["path"])
+        for d in sorted(near.get(f["path"], [])):
+            if d in by_path and d not in placed:
+                entry(d, "careful", "near-copy of %s: review only the differences" % f["path"],
+                      defines=[], uses_from=[f["path"]], used_by=[], tests=tests.get(d, []))
         for t in tests.get(f["path"], []):
             entry(t, "skim", "tests " + f["path"].rsplit("/", 1)[-1])
     # 2. everything else, most useful first
     rest = [f for f in files if f["path"] not in placed]
-    group = {"test": 0, "prod": 1, "docs": 2, "generated": 3, "binary": 4}
+    group = {"test": 0, "prod": 1, "i18n": 2, "docs": 3, "asset": 4, "generated": 5, "binary": 6}
 
     def why(f):
         if f["kind"] == "test":
@@ -492,9 +667,12 @@ def reading_order(files):
             return "formatting only"
         if f["pure_rename"]:
             return "renamed, no content change"
-        return {"docs": "docs", "generated": "generated", "binary": "binary"}.get(f["kind"], f["kind"])
-    for f in sorted(rest, key=lambda f: (group.get(f["kind"], 5), f["path"])):
-        entry(f["path"], "skim" if f["kind"] in ("test", "prod") else "skip", why(f))
+        if f["status"] == "D":
+            return "deleted %s" % f["kind"]
+        return {"docs": "docs", "generated": "generated", "binary": "binary", "asset": "image/font/asset",
+                "i18n": "translations: check keys exist in every locale"}.get(f["kind"], f["kind"])
+    for f in sorted(rest, key=lambda f: (group.get(f["kind"], 9), f["path"])):
+        entry(f["path"], "skim" if f["kind"] in ("test", "prod", "i18n") else "skip", why(f))
     return {"all": out, "unmatched_tests": tests.get("", [])}
 
 
@@ -513,6 +691,20 @@ def risk_signals(files, sensitive_paths):
             continue
         for sig_id, pattern, why in PATH_SIGNALS:
             if re.search(pattern, f["path"], re.I) and f["kind"] != "test":
+                changed = [l for h in f["hunks"] for l in h["lines"] if l[2].strip()]
+                if sig_id == "dependency" and f["path"].endswith("package.json"):
+                    vers = [l for l in changed if re.match(r'\s*"version"\s*:', l[2])]
+                    if changed and len(vers) == len(changed):
+                        old = next((l[2].split(":", 1)[1].strip(' ",') for l in vers if l[0] == "-"), "?")
+                        new = next((l[2].split(":", 1)[1].strip(' ",') for l in vers if l[0] == "+"), "?")
+                        add("version-bump", "Package version bump only: check it matches the release type (feature = minor).",
+                            f["path"], None, "%s → %s" % (old, new))
+                        continue
+                    deps = [l for l in changed if re.match(r'\s*"[@\w./-]+"\s*:\s*"[~^<>=*\d]', l[2])]
+                    if deps:
+                        for l in deps[:6]:
+                            add("dependency", why, f["path"], l[1] if l[0] == "+" else None, ("+ " if l[0] == "+" else "- ") + l[2])
+                        continue
                 add(sig_id, why, f["path"], None, "%s file (%s, +%d/-%d)" % (sig_id, f["status"], f["added"], f["removed"]))
         for sp in sensitive_paths:
             if inv_store.glob_match(f["path"], sp.get("glob", "")):
@@ -520,6 +712,21 @@ def risk_signals(files, sensitive_paths):
         if not needs_read(f):
             continue
         added_blob = "\n".join(l[2] for h in f["hunks"] for l in h["lines"] if l[0] == "+")
+        if f["lang"] == "python":
+            for h in f["hunks"]:
+                except_indent = None
+                for kind, ln, t in h["lines"]:
+                    if kind == "-":
+                        continue
+                    indent = len(t) - len(t.lstrip())
+                    if re.match(r"\s*except\b", t):
+                        except_indent = indent
+                    elif except_indent is not None and t.strip() and indent <= except_indent:
+                        except_indent = None
+                    elif (kind == "+" and except_indent is not None and re.match(r"\s*raise\s+\w+\(", t)
+                          and " from " not in t):
+                        add("py-cause-dropped", "A new exception raised inside an except without `from e`: the original cause is lost.",
+                            f["path"], ln, "+ " + t.strip())
         if f["lang"] == "go":
             for h in f["hunks"]:
                 plus = [(ln, t) for k, ln, t in h["lines"] if k == "+"]
@@ -548,12 +755,58 @@ def risk_signals(files, sensitive_paths):
     return list(hits.values())
 
 
-def api_changes(files, head, use_git, changed_paths):
-    """Public Java methods/types and exported Go funcs whose signature changed or were removed."""
+def is_partial_clone():
+    return run(["git", "config", "--get", "remote.origin.promisor"])[1].strip() == "true"
+
+
+def grep_scope(path):
+    """The package/workspace around a file: its first two folders (e.g. ds-batch/brand_infringement,
+    client/supplier-panel-plugins). Used to bound caller searches in a partial clone."""
+    parts = path.split("/")
+    return "/".join(parts[:2]) if len(parts) > 2 else (parts[0] if len(parts) > 1 else ".")
+
+
+def prefetch_tree(head, scopes):
+    """Fetch every file under `scopes` at `head` in one batch, so git grep doesn't download them one by one."""
+    code, out, _ = run(["git", "ls-tree", "-r", "--object-only", head, "--"] + sorted(scopes), timeout=120)
+    if code != 0:
+        code, out, _ = run(["git", "ls-tree", "-r", head, "--"] + sorted(scopes), timeout=120)
+        out = "\n".join(l.split()[2] for l in out.splitlines() if len(l.split()) >= 3)
+    oids = [o.strip() for o in out.splitlines() if o.strip()]
+    for i in range(0, len(oids), 2000):
+        try:
+            subprocess.run(["git", "-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "origin", "--no-tags",
+                            "--no-write-fetch-head", "--recurse-submodules=no", "--filter=blob:none", "--stdin"],
+                           input="\n".join(oids[i:i + 2000]) + "\n", capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            return
+
+
+GREP_STATE = {"timed_out": False}
+
+
+def git_grep(args, head, scopes):
+    """git grep with a time limit; after one timeout the remaining searches are skipped."""
+    if GREP_STATE["timed_out"]:
+        return ""
+    cmd = ["git", "grep", "-n"] + args + [head]
+    if scopes:
+        cmd += ["--"] + sorted(scopes)
+    code, out, _ = run(cmd, timeout=120)
+    if code == 124:
+        GREP_STATE["timed_out"] = True
+    return out if code in (0, 1) else ""
+
+
+def api_changes(files, head, use_git, changed_paths, notes=None):
+    """Public Java methods/types, exported Go funcs, Python defs/classes and exported TS symbols whose
+    signature changed or were removed; plus deleted modules that something still imports."""
     found = collections.OrderedDict()
     for f in files:
-        if not needs_read(f) or f["lang"] not in ("java", "go"):
+        if not needs_read(f) or f["lang"] not in ("java", "go", "python", "ts"):
             continue
+        if f["status"] == "D" and f["lang"] in ("python", "ts"):
+            continue  # whole module gone: checked by import path below
         added, removed = {}, {}
         for h in f["hunks"]:
             for kind, ln, text in h["lines"]:
@@ -562,21 +815,67 @@ def api_changes(files, head, use_git, changed_paths):
                     m = JAVA_TYPE.match(text) or JAVA_SIG.match(text)
                     if m:
                         name = m.group(3) if m.re is JAVA_TYPE else m.group(4)
-                else:
+                elif f["lang"] == "go":
                     m = GO_SIG.match(text)
                     if m:
                         name = m.group(2)
+                elif f["lang"] == "python":
+                    m = PY_SIG.match(text) or PY_DEF.match(text)
+                    if m:
+                        name = next((g for g in m.groups() if g), None)
+                        if name and name.startswith("__") and name.endswith("__"):
+                            name = None
+                else:
+                    m = TS_DEF.match(text)
+                    if m:
+                        name = m.group(1) or m.group(2)
                 if name and name not in ("if", "for", "while", "switch", "return", "new"):
                     (added if kind == "+" else removed)[name] = (ln, text.strip())
         for name in removed:
             change = "signature changed" if name in added else "removed or renamed"
+            if name not in added:
+                elsewhere = next((g["path"] for g in files if g is not f and any(
+                    l[0] == "+" and re.search(r"\b(def|class|function|const|let|type|interface|enum|func)\s+%s\b|^\s*%s\s*[:=]"
+                                              % (re.escape(name), re.escape(name)), l[2])
+                    for h in g["hunks"] for l in h["lines"])), None)
+                if elsewhere:
+                    change = "moved to " + elsewhere
             found[(f["path"], name)] = {"file": f["path"], "symbol": name, "change": change,
                                         "old": clip(removed[name][1]),
                                         "new": clip(added[name][1]) if name in added else None}
+    # props/params changes of a kept TS component are caught as "signature changed" above only when the
+    # export line itself changes; deleted modules are checked by import path below
     results = list(found.values())[:MAX_SYMBOLS]
+    scopes = None
+    deleted = [f for f in files if f["status"] == "D" and f["lang"] in ("ts", "python")]
+    if use_git and (results or deleted) and is_partial_clone():
+        scopes = {grep_scope(r["file"]) for r in results} | {grep_scope(f["path"]) for f in deleted}
+        prefetch_tree(head, scopes)
+        if notes is not None:
+            notes.append("Caller search was limited to %s (cached partial clone; run from your own clone to search the whole repo)."
+                         % ", ".join(sorted(scopes)))
+    if use_git:
+        for f in deleted:
+            stem = re.sub(r"\.(tsx?|jsx?|py)$", "", f["path"].rsplit("/", 1)[-1])
+            if stem in ("index", "__init__"):
+                stem = f["path"].rsplit("/", 2)[-2]
+            pattern = (r"""(from|import|require\()\s*\(?\s*['"][^'"]*/%s['"]""" % re.escape(stem) if f["lang"] == "ts"
+                       else r"(from|import)\s+[\w.]*\b%s\b" % re.escape(stem))
+            out = git_grep(["-E", pattern], head, scopes)
+            users = []
+            for line in out.splitlines():
+                parts = line[len(head) + 1:].split(":", 2) if line.startswith(head + ":") else line.split(":", 3)[1:]
+                if len(parts) == 3:
+                    users.append("%s:%s `%s`" % (parts[0], parts[1], clip(parts[2], 90).replace("`", "'")))
+            if users:
+                results.append({"file": f["path"], "symbol": stem, "change": "module deleted but still imported",
+                                "old": None, "new": None, "other_callers": len(users), "examples": users[:5],
+                                "checked": True})
     if use_git:
         for r in results:
-            code, out, _ = git("grep", "-n", "-w", r["symbol"], head)
+            if r.get("checked"):
+                continue
+            out = git_grep(["-w", r["symbol"]], head, scopes)
             users = []
             for line in out.splitlines():
                 parts = line[len(head) + 1:].split(":", 2) if line.startswith(head + ":") else line.split(":", 3)[1:]
@@ -585,10 +884,36 @@ def api_changes(files, head, use_git, changed_paths):
                     users.append("%s:%s%s `%s`" % (parts[0], parts[1], tag, clip(parts[2], 90).replace("`", "'")))
             r["other_callers"] = len(users)
             r["examples"] = users[:5]
+    if GREP_STATE["timed_out"] and notes is not None:
+        notes.append("Caller search timed out; some Blast radius counts are missing.")
     return results
 
 
+def prefetch_history_blobs(paths, base, notes):
+    """In a partial (blob-less) clone, blame downloads each old file version on demand, one round trip
+    at a time. Fetch the versions of the touched files from recent history in one batch first."""
+    if run(["git", "config", "--get", "remote.origin.promisor"])[1].strip() != "true" or not paths:
+        return
+    code, out, _ = run(["git", "rev-list", "--objects", "--missing=print", "--max-count=300", base, "--"] + sorted(paths),
+                       timeout=120)
+    missing = [l[1:].strip() for l in out.splitlines() if l.startswith("?")]
+    if not missing:
+        return
+    for i in range(0, len(missing), 2000):
+        chunk = "\n".join(missing[i:i + 2000]) + "\n"
+        try:
+            p = subprocess.run(["git", "-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "origin", "--no-tags",
+                                "--no-write-fetch-head", "--recurse-submodules=no", "--filter=blob:none", "--stdin"],
+                               input=chunk, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            notes.append("Prefetching file history timed out; blame fetched versions one by one.")
+            return
+        if p.returncode != 0:
+            return  # blame will still fetch lazily
+
+
 def history(files, base, repo, use_gh, notes):
+    prefetch_history_blobs({f["old"] for f in files if needs_read(f) and f["status"] in ("M", "R")}, base, notes)
     blame_calls = 0
     commits = {}
     for f in files:
@@ -747,7 +1072,7 @@ def existing_comments(repo, number, use_gh):
     if not (use_gh and repo and number):
         return None
     owner, name = repo.split("/", 1)
-    threads, reviews, author, cursor = [], [], None, None
+    threads, reviews, author, cursor, ok = [], [], None, None, False
     for _ in range(5):
         args = ["api", "graphql", "-f", "query=" + GQL_THREADS, "-F", "owner=" + owner, "-F", "name=" + name, "-F", "n=%d" % number]
         if cursor:
@@ -756,6 +1081,7 @@ def existing_comments(repo, number, use_gh):
         pr = (((data or {}).get("data") or {}).get("repository") or {}).get("pullRequest")
         if not pr:
             break
+        ok = True
         author = (pr.get("author") or {}).get("login")
         rt = pr["reviewThreads"]
         threads += rt["nodes"]
@@ -763,7 +1089,7 @@ def existing_comments(repo, number, use_gh):
         if not rt["pageInfo"]["hasNextPage"]:
             break
         cursor = rt["pageInfo"]["endCursor"]
-    if not threads and not reviews:
+    if not ok:
         return existing_comments_rest(repo, number)
     out = {"resolution": True, "total": len(threads), "resolved": sum(1 for t in threads if t["isResolved"]),
            "open": [], "bot_summaries": {}, "human_reviews": []}
@@ -899,6 +1225,8 @@ def render_md(d):
             L.append("%d. [%s] %s — %s; %s" % (i, r["read"].upper(), r["path"], bits[0], r["why"]))
             continue
         bits[0] += ", careful %d" % r["careful"]
+        if r.get("why"):
+            bits.append(r["why"])
         if r["defines"]:
             bits.append("defines " + ", ".join(r["defines"]))
         if r["uses_from"]:
@@ -909,6 +1237,15 @@ def render_md(d):
             bits.append("tests: " + ", ".join(t.rsplit("/", 1)[-1] for t in r["tests"]))
         L.append("%d. [READ] %s — %s" % (i, r["path"], "; ".join(bits)))
     L.append("")
+    if d.get("copies"):
+        L.append("## Copied code")
+        for c in d["copies"]:
+            if c["exact"]:
+                L.append("- %s: identical edit to %s (read once)" % (c["file"], c["copy_of"]))
+            else:
+                L.append("- %s: near-copy of %s (%d of %d added lines identical; review the differences)"
+                         % (c["file"], c["copy_of"], c["shared"], c["lines"]))
+        L.append("")
     if d.get("env_config"):
         L.append("## Per-environment config")
         for g in d["env_config"]:
@@ -1018,6 +1355,7 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--no-gh", action="store_true")
     ap.add_argument("--store")
+    ap.add_argument("--fast", action="store_true")
     a = ap.parse_args()
     if not a.pr and not a.local:
         ap.error("give a PR number/URL or --local BASE HEAD")
@@ -1098,6 +1436,7 @@ def main():
     files = parse_diff(diff_text)
     classify(files, base, head, in_git, notes)
     env_groups = group_env_configs(files)
+    copies = find_copies(files)
     mark_moved(files)
 
     meta["jira"] = sorted(set(JIRA_KEY.findall(" ".join([meta.get("title") or "", meta.get("body") or "", meta.get("branch") or ""]))))
@@ -1109,8 +1448,10 @@ def main():
 
     walk = reading_order(files)
     signals = risk_signals(files, sensitive)
-    api = api_changes(files, head, in_git, changed_paths)
-    hist = history(files, base, repo, use_gh, notes) if in_git else None
+    api = api_changes(files, head, in_git and not a.fast, changed_paths, notes)
+    hist = history(files, base, repo, use_gh, notes) if in_git and not a.fast else None
+    if a.fast:
+        notes.append("Run with --fast: blame history and caller search were skipped.")
     added_text = "\n".join(l[2] for f in files if needs_read(f) for h in f["hunks"] for l in h["lines"])
     invs = inv_store.match(store, repo, sorted(changed_paths), added_text) if repo else None
     if invs is None:
@@ -1135,7 +1476,7 @@ def main():
                  | {"needs_read": needs_read(f), "env_dup_of": f.get("env_dup_of")} for f in files]
     file_rows.sort(key=lambda r: (not r["needs_read"], -r["careful"]))
     digest = {"meta": meta, "repo": repo, "size": size, "files": file_rows, "signals": signals, "api": api,
-              "history": hist, "reading_order": walk, "env_config": env_groups, "invariants": invs, "existing_comments": ec, "notes": notes}
+              "history": hist, "reading_order": walk, "env_config": env_groups, "copies": copies, "invariants": invs, "existing_comments": ec, "notes": notes}
 
     pr_label = number or meta.get("pr_from_subject")
     label = ("pr-%d" % pr_label) if pr_label else re.sub(r"[^\w.-]+", "_", meta.get("branch") or head)

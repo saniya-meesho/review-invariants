@@ -10,6 +10,10 @@ has gone wrong here before, and what only they can judge**, so a 2,000-line AI-g
 a 20-minute focused review. Bots (mReview, CodeRabbit, SonarQube) already find line-level defects;
 do not compete with them.
 
+Supported stacks: Java/Spring, Kotlin (as Java), Go, Python (including PySpark/Databricks jobs) and
+JavaScript/TypeScript/React. Other languages still get the diff triage, history, invariants and
+review threads, but no language-specific risk checks or blast radius.
+
 Scripts do the deterministic gathering. You do the judgment. Never state a fact about history,
 callers or risk that is not in the digest or that you did not verify in the diff.
 
@@ -48,7 +52,11 @@ the invariant store before matching rules. Run:
 python3 <skill>/scripts/gather.py <PR number|URL>            # or: --local origin/develop HEAD
 ```
 
-It prints the output folder. Read `digest.md` in full. It contains: size breakdown, files that
+Add `--fast` for a quick triage that skips blame history and caller search (useful for a first look
+at a huge PR, or when GitHub is slow).
+
+It prints the output folder. Read `digest.md` in full. It contains: size breakdown, copied code
+(identical edits read once; near-copies to compare rather than read twice), files that
 need a read vs. set aside, a reading order for every file (from which file defines what the others use), script risk signals (unverified), changed public APIs with other
 callers, blamed earlier PRs with their review comments, fix/revert history, matching invariants,
 the state of review threads already on the PR (resolved ones are dropped; open ones are split into
@@ -83,6 +91,9 @@ PR description only.
 - **Verify every risk signal** in the diff. Drop false positives silently. Keep a signal only if
   you can say concretely what could go wrong. Merge it with any history, invariant or caller fact
   about the same spot.
+- **Copied code:** when the digest lists a near-copy (the same component or helper edited in two
+  packages or microfrontends), read the original, then review only the differences in the copy and
+  say whether they are intended. Code duplicated across packages is itself worth a question.
 - **Blast radius:** for each changed public API, event, schema or config key, say whether the other references are updated. A
   caller still using the old signature is a top finding.
 - **History:** a past review comment, hotfix or incident on the same lines is the most valuable
