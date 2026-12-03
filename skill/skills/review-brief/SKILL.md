@@ -83,7 +83,7 @@ PR description only.
 - **Verify every risk signal** in the diff. Drop false positives silently. Keep a signal only if
   you can say concretely what could go wrong. Merge it with any history, invariant or caller fact
   about the same spot.
-- **Callers:** for each changed public API, say whether the other references are updated. A
+- **Blast radius:** for each changed public API, event, schema or config key, say whether the other references are updated. A
   caller still using the old signature is a top finding.
 - **History:** a past review comment, hotfix or incident on the same lines is the most valuable
   thing in the brief. Quote it briefly with its link.
@@ -93,8 +93,8 @@ PR description only.
   style code?" Bad: "Is this tested?" (check it yourself).
 
 ### 5. Write
-Follow `references/brief-template.md` exactly: same sections in the same order (reading plan first;
-walkthrough, executive summary and out of scope last), at most ~1,400 words not counting paths and
+Follow `references/brief-template.md` exactly: same sections in the same order (executive summary
+first; walkthrough, team invariants, out of scope and couldn't check last), at most ~1,400 words not counting paths and
 links. Every claim cites `file:line` or a link. Save it as `brief.md` in the output folder
 and show it in the chat.
 
