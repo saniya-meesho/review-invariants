@@ -430,6 +430,15 @@ def reading_order(files):
     for f in files:
         if f["kind"] == "test":
             tests[test_target(f, files) or ""].append(f["path"])
+    # tests without a same-name file: attach to the changed file whose new symbols they use most
+    for t in list(tests.get("", [])):
+        tf = next(f for f in files if f["path"] == t)
+        ttext = "\n".join(l[2] for h in tf["hunks"] for l in h["lines"] if l[0] == "+")
+        score = {pth: sum(1 for x in syms if re.search(r"\b%s\b" % re.escape(x), ttext)) for pth, syms in defines.items()}
+        best = max(score, key=score.get) if score else None
+        if best and score[best]:
+            tests[""].remove(t)
+            tests[best].append(t)
 
     def rank(f):  # ties: config/schema last, then the file with more careful lines first
         cfg = f["path"].endswith((".yml", ".yaml", ".properties", ".json"))
@@ -441,14 +450,52 @@ def reading_order(files):
         order.append(nxt)
         done.add(nxt["path"])
         del left[nxt["path"]]
-    out = []
+    by_path = {f["path"]: f for f in files}
+    dups = collections.defaultdict(list)
+    for f in files:
+        if f.get("env_dup_of"):
+            dups[f["env_dup_of"]].append(f["path"])
+    out, placed = [], set()
+
+    def entry(path, read, why, **extra):
+        f = by_path[path]
+        placed.add(path)
+        e = {"path": path, "status": f["status"], "added": f["added"], "removed": f["removed"], "careful": f["careful"],
+             "read": read, "why": why}
+        e.update(extra)
+        out.append(e)
+
+    # 1. files that need a read, definitions first; each followed by its identical env copies and its tests
     for f in order:
-        out.append({"path": f["path"], "status": f["status"], "careful": f["careful"], "added": f["added"], "removed": f["removed"],
-                    "defines": sorted(defines[f["path"]])[:6],
-                    "uses_from": sorted(before[f["path"]]),
-                    "used_by": sorted("%s (%s)" % u for u in used_by[f["path"]])[:5],
-                    "tests": tests.get(f["path"], [])})
-    return {"order": out, "unmatched_tests": tests.get("", [])}
+        if f["careful"] == 0:  # only comments, imports or moved lines changed
+            entry(f["path"], "skim", "comments/imports only" if not f["moved"] else "moved code only")
+            for t in tests.get(f["path"], []):
+                entry(t, "skim", "tests " + f["path"].rsplit("/", 1)[-1])
+            continue
+        entry(f["path"], "careful", "", defines=sorted(defines[f["path"]])[:6], uses_from=sorted(before[f["path"]]),
+              used_by=sorted("%s (%s)" % u for u in used_by[f["path"]])[:5], tests=tests.get(f["path"], []))
+        for d in sorted(dups.get(f["path"], [])):
+            entry(d, "skim", "same change as " + f["path"].rsplit("/", 1)[-1])
+        for t in tests.get(f["path"], []):
+            entry(t, "skim", "tests " + f["path"].rsplit("/", 1)[-1])
+    # 2. everything else, most useful first
+    rest = [f for f in files if f["path"] not in placed]
+    group = {"test": 0, "prod": 1, "docs": 2, "generated": 3, "binary": 4}
+
+    def why(f):
+        if f["kind"] == "test":
+            tgt = test_target(f, files)
+            return "tests " + tgt.rsplit("/", 1)[-1] if tgt else "test"
+        if f.get("env_dup_of"):
+            return "same change as " + f["env_dup_of"].rsplit("/", 1)[-1]
+        if f["format_only"]:
+            return "formatting only"
+        if f["pure_rename"]:
+            return "renamed, no content change"
+        return {"docs": "docs", "generated": "generated", "binary": "binary"}.get(f["kind"], f["kind"])
+    for f in sorted(rest, key=lambda f: (group.get(f["kind"], 5), f["path"])):
+        entry(f["path"], "skim" if f["kind"] in ("test", "prod") else "skip", why(f))
+    return {"all": out, "unmatched_tests": tests.get("", [])}
 
 
 def risk_signals(files, sensitive_paths):
@@ -752,8 +799,8 @@ def existing_comments(repo, number, use_gh):
 
 
 def existing_comments_rest(repo, number):
-    if not (use_gh and repo and number):
-        return None
+    """Fallback when GraphQL fails: top-level inline comments and reviews, no resolution state.
+    The caller has already checked that gh is usable."""
     out = {"resolution": False, "inline": [], "reviews": []}
     for cm in gh_json(["api", "--paginate", "repos/%s/pulls/%d/comments" % (repo, number)], list) or []:
         if cm.get("in_reply_to_id"):
@@ -844,15 +891,14 @@ def render_md(d):
     L.append("## PR description")
     L.append((meta.get("body") or "(empty)").strip()[:2500])
     L.append("")
-    L.append("## Files that need a read (most careful lines first)")
-    for f in d["files"]:
-        if f["needs_read"]:
-            L.append("- %s [%s %s] +%d/-%d, careful %d, moved %d" % (f["path"], f["status"], f["lang"], f["added"], f["removed"], f["careful"], f["moved"]))
-    L.append("")
-    L.append("## Suggested reading order (script: definitions before the code that uses them)")
-    for i, r in enumerate(d["reading_order"]["order"], 1):
-        bits = ["%s, +%d/-%d, careful %d" % ({"A": "new", "M": "modified", "R": "renamed", "D": "deleted"}.get(r["status"], r["status"]),
-                                             r["added"], r["removed"], r["careful"])]
+    L.append("## Reading order for every file (script: definitions before the code that uses them; then copies, tests, docs, generated)")
+    for i, r in enumerate(d["reading_order"]["all"], 1):
+        bits = ["%s, +%d/-%d" % ({"A": "new", "M": "modified", "R": "renamed", "D": "deleted"}.get(r["status"], r["status"]),
+                                 r["added"], r["removed"])]
+        if r["read"] != "careful":
+            L.append("%d. [%s] %s — %s; %s" % (i, r["read"].upper(), r["path"], bits[0], r["why"]))
+            continue
+        bits[0] += ", careful %d" % r["careful"]
         if r["defines"]:
             bits.append("defines " + ", ".join(r["defines"]))
         if r["uses_from"]:
@@ -861,16 +907,7 @@ def render_md(d):
             bits.append("used by " + "; ".join(x.rsplit("/", 1)[-1] if "/" in x.split(" (")[0] else x for x in r["used_by"]))
         if r["tests"]:
             bits.append("tests: " + ", ".join(t.rsplit("/", 1)[-1] for t in r["tests"]))
-        L.append("%d. %s — %s" % (i, r["path"], "; ".join(bits)))
-    if d["reading_order"]["unmatched_tests"]:
-        L.append("- other tests: " + ", ".join(d["reading_order"]["unmatched_tests"]))
-    L.append("")
-    L.append("## Set aside (skim only)")
-    for f in d["files"]:
-        if not f["needs_read"]:
-            reason = ("format-only" if f["format_only"] else "pure rename" if f["pure_rename"]
-                      else "same change as " + f["env_dup_of"] if f.get("env_dup_of") else f["kind"])
-            L.append("- %s: %s" % (f["path"], reason))
+        L.append("%d. [READ] %s — %s" % (i, r["path"], "; ".join(bits)))
     L.append("")
     if d.get("env_config"):
         L.append("## Per-environment config")
