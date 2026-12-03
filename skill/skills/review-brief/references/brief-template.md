@@ -1,13 +1,20 @@
 # Brief template
 
 Use these sections in this order. Leave out a section only if it would be empty, except
-"Couldn't check", which always appears. The reading plan comes first so the reviewer can start at
-once; the walkthrough, executive summary and out-of-scope list close the brief.
+"Couldn't check", which always appears. The order is fixed: executive summary, reading plan, risky
+spots, history, blast radius, questions, already raised, walkthrough, team invariants, out of scope,
+couldn't check.
 
 Keep it to about 1,400 words, not counting links and file paths. Most of that is the walkthrough.
 
 ```markdown
 ## Review brief: <PR title> (#<n>)
+
+### Executive summary
+**In one line:** <what the PR does, in plain words>.
+**Size:** +<added>/-<removed> in <files> files → about **<careful> lines need a careful read** (~<min> min).
+Set aside: <generated n · tests n · docs n · identical env configs n · format-only n · moved lines n>.
+**Risk:** Low | Medium | High: <one clause naming the main reason>.
 
 ### Reading plan
 1. **<Story name>**: READ CAREFULLY, ~<min> min
@@ -21,10 +28,7 @@ Keep it to about 1,400 words, not counting links and file paths. Most of that is
 ### History on these lines
 - <PR #n / incident KEY-n, date>: "<short quote of the past comment or fix>". <link>
 
-### Team invariants
-- [<id>] <rule>. **<Holds / Looks violated / Can't tell>** at <file:line>.
-
-### Who else is affected
+### Blast radius
 - `<Symbol>` <signature changed/removed>: <n> other references; <updated or NOT updated: file:line>.
 
 ### Questions only you can answer
@@ -37,9 +41,6 @@ Keep it to about 1,400 words, not counting links and file paths. Most of that is
 - Answered, not resolved: <who asked what> → author: <their reasoning>. Say if you agree with the pushback.
 <latest bot verdict per bot in one line; human approvals / change requests>.
 
-### Couldn't check
-- <source that failed or was skipped>.
-
 ### Walkthrough (every file, in the order to read it)
 1. `<path>` (<new|modified|deleted|renamed>, +<a>/-<r>) · READ: <what this file does in this PR, 1–2 sentences>.
    **Look for:** <the one thing to check here, with file:line>.
@@ -47,14 +48,14 @@ Keep it to about 1,400 words, not counting links and file paths. Most of that is
 ...
 N. `<path>` (…) · SKIP: <generated / docs / lock file>.
 
-### Executive summary
-**In one line:** <what the PR does, in plain words>.
-**Size:** +<added>/-<removed> in <files> files → about **<careful> lines need a careful read** (~<min> min).
-Set aside: <generated n · tests n · docs n · identical env configs n · format-only n · moved lines n>.
-**Risk:** Low | Medium | High: <one clause naming the main reason>.
+### Team invariants
+- [<id>] <rule>. **<Holds / Looks violated / Can't tell>** at <file:line>.
 
 ### Out of scope (not in the ticket)
 - <change> (<file:line>): <CAT-123 / the description doesn't mention it>.
+
+### Couldn't check
+- <source that failed or was skipped>.
 ```
 
 Walkthrough rules:
@@ -69,6 +70,12 @@ Walkthrough rules:
 
 ```markdown
 ## Review brief: CAT-519 Switch price validation to style code (#7)
+
+### Executive summary
+**In one line:** Price validation now looks up Redis by seller style code instead of catalog ID, and records which supplier last used each style code.
+**Size:** +27/-16 in 7 files → about **14 lines need a careful read** (~5 min).
+Set aside: generated 1 · tests 1 · format-only 1 · moved lines 3.
+**Risk:** High: the change goes against a saved team invariant on the same code, and one caller no longer compiles.
 
 ### Reading plan
 1. **Lookup key change**: READ CAREFULLY, ~3 min
@@ -86,10 +93,7 @@ Walkthrough rules:
 ### History on these lines
 - PR #117 (hotfix, CAT-482): "Empty hash from Redis means the key was evicted, not that price is valid." https://github.com/Meesho/catalog-pricing/pull/117#discussion_r9
 
-### Team invariants
-- [inv-324482] Key price lookups on system catalog ID, never on seller Style Code. **Looks violated** at PriceValidator.java:13.
-
-### Who else is affected
+### Blast radius
 - `validate(String, double)` → `validate(String, double, String)`: 1 other reference, **NOT updated**: UploadService.java:6 still passes 2 arguments (build will fail).
 
 ### Questions only you can answer
@@ -99,9 +103,6 @@ Walkthrough rules:
 
 ### Already raised
 1 open thread of 1, waiting on the author: mReview, empty catch at PriceValidator.java:16. CodeRabbit: walkthrough only.
-
-### Couldn't check
-- Nothing skipped.
 
 ### Walkthrough (every file, in the order to read it)
 1. `KeyUtil.java` (new, +8) · SKIM: the key normaliser moved out of PriceValidator unchanged. Read first because the lookup key is built with it.
@@ -115,13 +116,13 @@ Walkthrough rules:
    **Look for:** no WaitGroup, so it returns before the work finishes (:7); `workers` is never used.
 7. `internal/gen/mock_redis.go` (new, +3) · SKIP: generated mock.
 
-### Executive summary
-**In one line:** Price validation now looks up Redis by seller style code instead of catalog ID, and records which supplier last used each style code.
-**Size:** +27/-16 in 7 files → about **14 lines need a careful read** (~5 min).
-Set aside: generated 1 · tests 1 · format-only 1 · moved lines 3.
-**Risk:** High: the change goes against a saved team invariant on the same code, and one caller no longer compiles.
+### Team invariants
+- [inv-324482] Key price lookups on system catalog ID, never on seller Style Code. **Looks violated** at PriceValidator.java:13.
 
 ### Out of scope (not in the ticket)
 - MAX_RETRIES 3 → 10 (PriceValidator.java:6) and redis-ttl 3600 → 86400 (application.yml:2): CAT-519 covers only the lookup key.
 - ProcessBatch now starts one goroutine per item (main.go:7): unrelated to pricing.
+
+### Couldn't check
+- Nothing skipped.
 ```
