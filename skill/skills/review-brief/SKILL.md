@@ -49,7 +49,7 @@ python3 <skill>/scripts/gather.py <PR number|URL>            # or: --local origi
 ```
 
 It prints the output folder. Read `digest.md` in full. It contains: size breakdown, files that
-need a read vs. set aside, a suggested reading order (from which file defines what the others use), script risk signals (unverified), changed public APIs with other
+need a read vs. set aside, a reading order for every file (from which file defines what the others use), script risk signals (unverified), changed public APIs with other
 callers, blamed earlier PRs with their review comments, fix/revert history, matching invariants,
 the state of review threads already on the PR (resolved ones are dropped; open ones are split into
 "waiting on the author" and "answered by the author but not resolved"), the latest summary per bot,
@@ -70,12 +70,14 @@ retry/timeout/limit values, deleted behaviour. If there is no ticket, say the in
 PR description only.
 
 ### 4. Judge
-- **Walkthrough:** list every file that needs a read, once each, in the order the reviewer should
-  open them. Start from the digest's "Suggested reading order" (definitions before the code that
-  uses them). Reorder when a different order reads better, for example the entry point first for a
-  request flow, and keep a file next to its config. For each file: what it does in this PR in 1–2
-  sentences, and one "Look for" pointing at the spot that needs judgment. End with the tests (and
-  which file each covers) and the set-aside files in one line.
+- **Walkthrough:** list **every file in the PR**, once each, in the order someone reading the whole
+  PR should open them, including tests, identical env configs, docs and generated files. Start from
+  the digest's "Reading order for every file" (definitions before the code that uses them, each test
+  right after the file it covers, identical env copies right after the one to read, then docs and
+  generated files). Reorder when a different order reads better, for example the entry point first
+  for a request flow. Mark each file READ, SKIM or SKIP. READ files get what the file does in this PR
+  in 1–2 sentences plus one "Look for" at the spot that needs judgment. SKIM and SKIP files get one
+  line. Check the count: the walkthrough must name as many files as the digest lists.
 - **Change stories:** group the work into 3–6 stories. Each has a name, files with line ranges,
   a `READ CAREFULLY` or `SKIM` label, minutes, and one line on what it does.
 - **Verify every risk signal** in the diff. Drop false positives silently. Keep a signal only if
@@ -91,8 +93,9 @@ PR description only.
   style code?" Bad: "Is this tested?" (check it yourself).
 
 ### 5. Write
-Follow `references/brief-template.md` exactly: same sections, same order, at most ~1,100 words
-excluding links. Every claim cites `file:line` or a link. Save it as `brief.md` in the output folder
+Follow `references/brief-template.md` exactly: same sections in the same order (reading plan first;
+walkthrough, executive summary and out of scope last), at most ~1,400 words not counting paths and
+links. Every claim cites `file:line` or a link. Save it as `brief.md` in the output folder
 and show it in the chat.
 
 Do not post anything to GitHub unless the user asks. If they do, post the brief as one PR comment:
