@@ -692,12 +692,13 @@ def risk_signals(files, sensitive_paths):
         for sig_id, pattern, why in PATH_SIGNALS:
             if re.search(pattern, f["path"], re.I) and f["kind"] != "test":
                 changed = [l for h in f["hunks"] for l in h["lines"] if l[2].strip()]
-                if sig_id == "dependency" and f["path"].endswith("package.json"):
-                    vers = [l for l in changed if re.match(r'\s*"version"\s*:', l[2])]
+                if sig_id == "dependency" and f["path"].endswith(("package.json", "setup.py", "pyproject.toml", "setup.cfg")):
+                    vers = [l for l in changed if re.match(r'\s*"?version"?\s*[:=]', l[2])]
                     if changed and len(vers) == len(changed):
-                        old = next((l[2].split(":", 1)[1].strip(' ",') for l in vers if l[0] == "-"), "?")
-                        new = next((l[2].split(":", 1)[1].strip(' ",') for l in vers if l[0] == "+"), "?")
-                        add("version-bump", "Package version bump only: check it matches the release type (feature = minor).",
+                        val = lambda t: re.split(r"[:=]", t, 1)[1].strip(" \"',")  # noqa: E731
+                        old = next((val(l[2]) for l in vers if l[0] == "-"), "?")
+                        new = next((val(l[2]) for l in vers if l[0] == "+"), "?")
+                        add("version-bump", "Version bump only: check it follows the repo's release convention.",
                             f["path"], None, "%s → %s" % (old, new))
                         continue
                     deps = [l for l in changed if re.match(r'\s*"[@\w./-]+"\s*:\s*"[~^<>=*\d]', l[2])]
@@ -712,6 +713,7 @@ def risk_signals(files, sensitive_paths):
         if not needs_read(f):
             continue
         added_blob = "\n".join(l[2] for h in f["hunks"] for l in h["lines"] if l[0] == "+")
+        in_doc = False  # inside a Python docstring: prose, not code
         if f["lang"] == "python":
             for h in f["hunks"]:
                 except_indent = None
@@ -737,7 +739,15 @@ def risk_signals(files, sensitive_paths):
                         add("swallowed-error", "Go error checked and then dropped: the caller never learns about the failure.",
                             f["path"], ln, "+ " + t.strip() + " → " + nxt)
         for h in f["hunks"]:
+            in_doc = False
             for kind, ln, text in h["lines"]:
+                if f["lang"] == "python":
+                    st = text.strip()
+                    quotes = st.count('"""') + st.count("\'\'\'")
+                    if in_doc or quotes:
+                        if quotes % 2 == 1:
+                            in_doc = not in_doc
+                        continue
                 if is_trivial(text, f["lang"]) and not text.strip().startswith("@"):
                     continue
                 for sig_id, side, pattern, langs, why in LINE_SIGNALS:
