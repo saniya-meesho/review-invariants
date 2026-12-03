@@ -106,8 +106,16 @@ PR description only.
 ### 5. Write
 Follow `references/brief-template.md` exactly: same sections in the same order (executive summary
 first; walkthrough, team invariants, out of scope and couldn't check last), at most ~1,400 words not counting paths and
-links. Every claim cites `file:line` or a link. Save it as `brief.md` in the output folder
-and show it in the chat.
+links. Every claim cites `file:line` or a link. Save it as `brief.md` in the output folder,
+then open it for the reviewer:
+
+```bash
+python3 <skill>/scripts/open_brief.py <out>/brief.md
+```
+
+This opens the file in their default app for `.md` files (`open` on macOS, `xdg-open` on Linux,
+`start` on Windows) and prints its path. If opening fails, or `REVIEW_BRIEF_NO_OPEN=1` is set, just
+give the path. Also show a short summary in the chat: the executive summary and the questions.
 
 Do not post anything to GitHub unless the user asks. If they do, post the brief as one PR comment:
 `gh pr comment <n> --body-file <out>/brief.md`. Never post line comments.
