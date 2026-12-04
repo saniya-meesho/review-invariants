@@ -1,6 +1,6 @@
 {
   "name": "review-brief",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Prepares a human reviewer for a PR: reading plan, set-aside noise, intent check, risky spots, history on the touched lines, team invariants and questions only the reviewer can answer.",
   "author": {"name": "Saniya Mathur"},
   "keywords": ["code-review", "pull-request", "review", "invariants"]
