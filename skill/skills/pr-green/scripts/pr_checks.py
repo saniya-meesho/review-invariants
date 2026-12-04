@@ -34,6 +34,7 @@ import urllib.request
 import base64
 
 PAUSED_LABEL = "automatic-cicd-paused"
+STUCK_MINUTES = 60                 # a check running longer than this is stuck
 COVERAGE_AUTO_LIMIT = 150          # uncovered new lines we will cover without asking
 RERUN_PHRASE = "/tt rerun ftr"
 FAIL = {"failure", "error", "timed_out", "cancelled", "action_required", "startup_failure", "stale"}
@@ -199,15 +200,22 @@ def read_jenkins(text):
     # unit/service tests (Go, Java/Maven/Gradle, pytest, jest)
     fails = re.findall(r"--- FAIL: (\S+)", t)
     fails += re.findall(r"^\S*\s*FAIL\s+(\S+)\s+[\d.]+s", t, re.M)
-    fails += re.findall(r"\[ERROR\]\s+(\S+)\s+.*?(?:FAILURE|ERROR)!", t)
-    fails += re.findall(r"^FAILED (\S+::\S+)", t, re.M)
-    fails += re.findall(r"●\s+(.+?) › ", t)
-    if fails or re.search(r"Tests run: \d+, Failures: [1-9]|Tests run: \d+, Failures: \d+, Errors: [1-9]", t):
+    # Maven surefire summary: "[ERROR]   FooTest.bar:58 expected: <true> but was: <false>"
+    block = re.search(r"\[ERROR\] (?:Failures|Errors):\s*\n(.*?)\n\S*\s*\[(?:INFO|ERROR)\] Tests run:", t, re.S)
+    if block:
+        fails += [x.strip() for x in re.findall(r"\[ERROR\]\s{2,}(\S+:\d+.*)$", block.group(1), re.M)]
+    if not block:  # per-test lines: "[ERROR] com.x.FooTest.bar(String, ...)[2]  Time elapsed: 0.1 s  <<< FAILURE!"
+        fails += ["%s.%s" % m for m in re.findall(r"\[ERROR\] (?:[\w$]+\.)*([\w$]+)\.(\w+)(?:\(.*?\))?(?:\[\d+\])?\s+Time elapsed.*<<< (?:FAILURE|ERROR)!", t)]
+    fails += re.findall(r"^FAILED (\S+::\S+)", t, re.M)          # pytest
+    fails += re.findall(r"\u25cf\s+(.+?) \u203a ", t)            # jest
+    tests_failed = bool(fails) or bool(re.search(r"Tests run: \d+, Failures: [1-9]|Tests run: \d+, Failures: \d+, Errors: [1-9]|There are test failures", t))
+    if tests_failed:
         r["problems"].append({"kind": "tests", "detail": sorted(set(fails))[:30]})
-    # build / compile
+    # build / compile (needs real compiler output; Maven says BUILD FAILURE for test failures too)
     comp = re.findall(r"^\S*\s*(\S+\.(?:go|java|kt|ts|tsx|js):\d+:\d+: .+)$", t, re.M)  # needs a column: t.Log lines have none
     comp += re.findall(r"\[ERROR\] (/\S+\.(?:java|kt):\[\d+,\d+\] .+)", t)
-    if comp or re.search(r"BUILD FAILURE|Build did NOT complete successfully|COMPILATION ERROR|cannot find symbol", t):
+    if comp or re.search(r"COMPILATION ERROR|cannot find symbol|Build did NOT complete successfully|compilation failed", t) or (
+            re.search(r"BUILD FAILURE", t) and not tests_failed):
         r["problems"].append({"kind": "build", "detail": [ANSI.sub("", c)[:200] for c in comp[:20]]})
     # Sonar
     if re.search(r"Failed to upload report: Error 5\d\d", t):
@@ -317,6 +325,15 @@ def sonar_items(s, changed):
     return items
 
 
+def minutes_since(ts):
+    import datetime as dt
+    try:
+        t = dt.datetime.strptime((ts or "").replace("Z", "+0000"), "%Y-%m-%dT%H:%M:%S%z")
+    except ValueError:
+        return 0
+    return (dt.datetime.now(dt.timezone.utc) - t).total_seconds() / 60
+
+
 # ---------------------------------------------------------------- classification
 def latest(attempts):
     return sorted(attempts, key=lambda a: a.get("when") or "")[-1]
@@ -334,6 +351,10 @@ def classify(by_name, labels, out_dir, changed):
         last = latest(attempts)
         state, text, n = last["state"], last["text"] or "", name.lower()
         states = {a["state"] for a in attempts}
+        if state in PENDING and PAUSED_LABEL not in labels and minutes_since(last["when"]) > STUCK_MINUTES:
+            items.append({"name": name, "category": "rerun",
+                          "reason": "stuck: running for %d min" % minutes_since(last["when"]), "detail": []})
+            continue
         if state in PASS or state in PENDING:
             continue  # running checks are left alone; a paused PR is handled by the label step
         if n == "pr validation":
@@ -509,10 +530,11 @@ def main():
     for r in checks_for(repo, head):
         by_name.setdefault(r["name"], []).append(r)
     items = classify(by_name, labels, out, set(changed))
-    running = sorted(n for n, v in by_name.items() if latest(v)["state"] in PENDING)
+    running = sorted(n for n, v in by_name.items() if latest(v)["state"] in PENDING
+                     and minutes_since(latest(v)["when"]) <= STUCK_MINUTES)
     if running:
         items.append({"name": "Still running", "category": "info", "reason": ", ".join(running) +
-                      ": not judged yet; run /pr-green again when they finish", "detail": []})
+                      ": not judged yet; wait for them (pr_wait.py)", "detail": []})
     if PAUSED_LABEL in labels:
         items.append({"name": "Jenkins/Sonar", "category": "info", "reason": "not run on this commit (CI paused by `%s`); "
                       "tests, build and coverage are unknown until CI runs" % PAUSED_LABEL, "detail": []})
@@ -521,7 +543,11 @@ def main():
     rerun_done = rerun_already_requested(pr, head_date)
     steps = plan(items, labels, mine, rerun_done)
 
-    report = {"repo": repo, "pr": number, "title": pr.get("title"), "url": pr.get("url"), "head": head,
+    watch = set()  # checks to see re-run before judging again (used by pr_wait.py)
+    for n, v in by_name.items():
+        if latest(v)["state"] not in PASS:
+            watch.add("Jenkins" if re.search(r"^\[(ftr|stg)\]|^continuous-integration/jenkins", n) else n)
+    report = {"repo": repo, "watch": sorted(watch), "pr": number, "title": pr.get("title"), "url": pr.get("url"), "head": head,
               "head_ref": pr.get("headRefName"), "author": (pr.get("author") or {}).get("login"), "me": login,
               "mine": mine, "labels": labels, "rerun_already_requested": rerun_done,
               "changed_files": changed, "items": items, "plan": steps}
