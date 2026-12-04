@@ -7,7 +7,7 @@ mReview, CodeRabbit or SonarQube.
 
 Copy the skill into your personal skills folder:
 
-    cp -r skills/review-brief ~/.claude/skills/
+    cp -r skills/review-brief skills/pr-green ~/.claude/skills/
 
 Or, once it is published to `Meesho/meesho-open-m-skills`:
 
@@ -24,6 +24,17 @@ Optional: the Atlassian connector (Jira intent check) and a clone of the central
     /review-brief https://github.com/Meesho/<repo>/pull/1234
     /review-brief --local origin/develop HEAD # your own branch, before raising the PR
     /review-brief remember "src/main/java/**/pricing/*" "Key price lookups on catalog ID, never style code"
+
+## pr-green
+
+Gets a PR's checks green in one pass: reads every failing check, finds the cause from the Jenkins log and the
+Sonar API, fixes what is safe (tests, small coverage gaps, AI-Blitz rows, CAC schema, Context Maintainer last),
+pushes once, removes `automatic-cicd-paused`, comments `/tt rerun ftr` for infra failures, and tells you the rest.
+Acts only on PRs you authored.
+
+    /pr-green 1234
+
+Needs: `gh`, m-test's Jenkins token (`~/.cache/m-test/jenkins.env`), and `sonar auth login` (SonarQube CLI), on VPN.
 
 ## What's inside
 
