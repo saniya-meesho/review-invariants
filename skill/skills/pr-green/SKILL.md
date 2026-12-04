@@ -1,11 +1,12 @@
 ---
 name: pr-green
-description: Get a Meesho PR's checks green without the fix-one-break-another loop. Reads every failing check (Context Maintainer, AI-Blitz, Jenkins tests/build, Sonar quality gate, CAC, PR Validation, m-review, semgrep), finds the real cause from the Jenkins log and the Sonar API, fixes what is safe in the right order, pushes once, and tells you the rest. Use when a PR has red or stuck checks, or the user says "make my PR green", "fix my checks", "why is CI failing", "/pr-green".
+description: Get a Meesho PR's checks green without the fix-one-break-another loop. Reads every failing check (Context Maintainer, AI-Blitz, Jenkins tests/build, Sonar quality gate, CAC, PR Validation, m-review, semgrep), finds the real cause from the Jenkins log and the Sonar API, fixes what is safe in the right order, pushes once, waits for CI and repeats until the PR is green, and tells you only what needs you. Use when a PR has red or stuck checks, or the user says "make my PR green", "fix my checks", "why is CI failing", "/pr-green".
 ---
 
 # pr-green
 
-Goal: one pass that leaves the PR green, or tells the user exactly what only they can do.
+Goal: hand back a green PR. Keep going on your own (diagnose → act → wait for CI → diagnose again) until
+every check passes, and stop early only for things that need the user. Never ask the user to run /pr-green again.
 Never a second push to fix something the first push broke.
 
 ## 0. Inputs and preconditions
@@ -58,7 +59,30 @@ The order matters: Context Maintainer reconciles a specific commit, so anything 
 
 Pushes, the label removal and the rerun comment are automatic on the user's own PR. No need to ask, except for `[ask]` items.
 
-## 3. Tell the user (`[tell]`, `[info]`)
+## 3. Wait for CI, then go round again
+
+Right after any action (push, label removal, rerun comment), or when nothing needed doing but checks are still
+running, note the time and the `watch` list from `report.json`,
+then wait. Each call waits at most 9 minutes; call it with a 10-minute Bash timeout (600000 ms) and repeat while it exits 3:
+
+```bash
+python3 <skill>/scripts/pr_wait.py <PR> --since <UTC time of the action, e.g. 2026-12-04T10:15:00Z> --watch "<watch list, comma-separated>"
+```
+
+Tell the user once, in one line, that you're waiting for CI (and roughly how long). Don't narrate each poll.
+
+When it exits 0, run `pr_checks.py` again and act on the new plan, same order and rules. Repeat until a stop condition:
+
+- **Green**: no failing checks left (the PR Validation form may still be open): finish.
+- **Only user items left** (`tell`, `form`, or an `ask` the user hasn't answered): finish.
+- **No progress**: the same failure is still there after its fix or after its one `/tt rerun ftr`: stop on that item and tell
+  the user what you tried. Never fix the same failure a third time, never comment a second rerun on the same commit.
+- **Limits**: at most 4 rounds or 60 minutes of waiting in total; then report where things stand.
+- `pr_wait.py` exits 1, or the label comes back: report it and stop.
+
+Not the user's PR: no actions, so no waiting. Report once and finish.
+
+## 4. Tell the user (`[tell]`, `[info]`)
 
 One short list, each with what you found and what they should do:
 - Sonar bugs, vulnerabilities, hotspots; complexity and other non-mechanical smells (with counts per rule).
@@ -67,15 +91,17 @@ One short list, each with what you found and what they should do:
 - Ambiguous root causes, fixes outside the PR's files, anything you couldn't verify locally.
 - Anything the script couldn't read (Jenkins/Sonar unreachable).
 
-## 4. PR Validation form (`[form]`)
+## 5. PR Validation form (`[form]`)
 
-pr-green does not fill the form. When everything else is green (or will be after the push), give the user the missing
+pr-green does not fill the form. When everything else is green, give the user the missing
 fields and the form link from the report and ask them to fill it.
 
-## 5. Finish
+## 6. Finish
 
-Reply with: what was fixed (commits, one line each), what was pushed/commented/unlabelled, what's left for the user,
-and the form link if needed. Suggest running `/pr-green` again after CI finishes (about 10–15 min) to confirm green.
+Reply once, at the end: the final state of every check, what you fixed (one line per commit), what you pushed /
+unlabelled / commented, how many rounds it took, and what's left for the user (the `tell` items and the form with its
+link and missing fields). Don't end with "run /pr-green again": if CI was still running when a limit was hit, say which
+checks were still running.
 
 ## Testing without touching a PR
 
