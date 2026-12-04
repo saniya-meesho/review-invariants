@@ -1155,9 +1155,52 @@ def existing_comments_rest(repo, number):
 
 
 # ----------------------------------------------------------------------------- output
+def annotate_patch(raw):
+    """Prefix every diff line with its real line number, so a brief never cites a patch-file line.
+        143 +added line           (line 143 of the file at the PR head)
+        144  context line         (line 144 at the PR head)
+       o97 -removed line          (line 97 of the file at the base; gone at the head)
+    Headers and @@ lines are kept as they are."""
+    out, old_ln, new_ln, in_hunk = [], 0, 0, False
+    for line in raw.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+            out.append(line)
+            continue
+        m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+        if m:
+            old_ln, new_ln, in_hunk = int(m.group(1)), int(m.group(2)), True
+            out.append(line)
+            continue
+        if not in_hunk or line.startswith(("+++", "---", "\\")):
+            out.append(line)
+            continue
+        tag, text = line[:1], line[1:]
+        if tag == "+":
+            out.append("%6d +%s" % (new_ln, text))
+            new_ln += 1
+        elif tag == "-":
+            out.append("%6s -%s" % ("o%d" % old_ln, text))
+            old_ln += 1
+        else:
+            out.append("%6d  %s" % (new_ln, text))
+            old_ln += 1
+            new_ln += 1
+    return "\n".join(out) + "\n"
+
+
+PATCH_HEADER = ("# Line numbers on the left are real file lines, not lines of this patch file.\n"
+                "#   '143 +' = line 143 at the PR head; '143  ' = unchanged line 143 at the PR head;\n"
+                "#   'o97 -' = line 97 at the base (removed). Cite only head line numbers in the brief.\n")
+
+
 def write_patch(path, files, pick, base, head, use_git, raw_by_path):
     chosen = [f for f in files if pick(f)]
     with open(path, "w") as fh:
+        fh.write(PATCH_HEADER)
+        for f in chosen:
+            fh.write(annotate_patch(raw_by_path.get(f["path"], "")))
+    with open(path.replace(".patch", ".raw.patch"), "w") as fh:  # untouched unified diff, for tools
         for f in chosen:
             fh.write(raw_by_path.get(f["path"], ""))
     return len(chosen)
@@ -1483,8 +1526,11 @@ def main():
         "moved_lines": sum(f["moved"] for f in files),
     }
     file_rows = [{k: f[k] for k in ("path", "old", "status", "lang", "kind", "added", "removed", "careful", "moved", "format_only", "pure_rename")}
-                 | {"needs_read": needs_read(f), "env_dup_of": f.get("env_dup_of")} for f in files]
+                 | {"needs_read": needs_read(f), "env_dup_of": f.get("env_dup_of"),
+                    "hunks": [[h["new_start"], h["new_len"]] for h in f["hunks"]]} for f in files]
     file_rows.sort(key=lambda r: (not r["needs_read"], -r["careful"]))
+    meta["head_ref"] = head
+    meta["repo_dir"] = os.getcwd() if in_git else None
     digest = {"meta": meta, "repo": repo, "size": size, "files": file_rows, "signals": signals, "api": api,
               "history": hist, "reading_order": walk, "env_config": env_groups, "copies": copies, "invariants": invs, "existing_comments": ec, "notes": notes}
 

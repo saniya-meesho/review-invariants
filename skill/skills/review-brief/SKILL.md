@@ -64,7 +64,11 @@ the state of review threads already on the PR (resolved ones are dropped; open o
 and a "Couldn't check" list.
 
 ### 2. Read the code that matters
-- Read `focus.patch`. If it is over ~2,500 lines, read it file by file in the digest's order
+- Read `focus.patch`. **Line numbers in it are real file lines, not patch-file lines:** each line starts
+  with its line number at the PR head (`143 +added`, `144  context`) or at the base for removed lines
+  (`o97 -removed`). Cite the head number. Never cite the line number your file viewer shows for the
+  patch file itself. Removed lines are cited as `old :97`.
+- If `focus.patch` is over ~2,500 lines, read it file by file in the digest's order
   (most careful lines first) and stop expanding once you can describe every change story.
 - Glance at `tests.patch` only to see whether each risky story has a test. Don't review tests line by line.
 - Don't read set-aside files except to confirm a classification you doubt.
@@ -107,7 +111,8 @@ PR description only.
 Follow `references/brief-template.md` exactly: same sections in the same order (executive summary
 first; walkthrough, team invariants, out of scope and couldn't check last), at most ~1,400 words not counting paths and
 links. Every claim cites `file:line` or a link. Save it as `brief.md` in the output folder,
-then open it for the reviewer:
+then open it for the reviewer. Opening first checks every `file:line` you cited against the PR head; if
+a citation fails (file not at the head, line past the end of the file), fix it and run it again:
 
 ```bash
 python3 <skill>/scripts/open_brief.py <out>/brief.md
