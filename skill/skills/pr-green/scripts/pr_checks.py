@@ -509,6 +509,13 @@ def main():
     for r in checks_for(repo, head):
         by_name.setdefault(r["name"], []).append(r)
     items = classify(by_name, labels, out, set(changed))
+    running = sorted(n for n, v in by_name.items() if latest(v)["state"] in PENDING)
+    if running:
+        items.append({"name": "Still running", "category": "info", "reason": ", ".join(running) +
+                      ": not judged yet; run /pr-green again when they finish", "detail": []})
+    if PAUSED_LABEL in labels:
+        items.append({"name": "Jenkins/Sonar", "category": "info", "reason": "not run on this commit (CI paused by `%s`); "
+                      "tests, build and coverage are unknown until CI runs" % PAUSED_LABEL, "detail": []})
     login = me()
     mine = bool(login) and login == (pr.get("author") or {}).get("login")
     rerun_done = rerun_already_requested(pr, head_date)
